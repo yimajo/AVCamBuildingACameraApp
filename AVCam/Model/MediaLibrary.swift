@@ -111,18 +111,6 @@ actor MediaLibrary {
     
     // MARK: - Thumbnail handling
     
-    private func loadInitialThumbnail() async {
-        // Only load an initial thumbnail if the user has already authorized the app to write to the Photos library.
-        // Deferring this call prevents the app from prompting for Photos authorization when the app starts.
-        guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
-        
-        let options = PHFetchOptions()
-        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-        if let asset = PHAsset.fetchAssets(with: options).lastObject {
-            await createThumbnail(for: asset)
-        }
-    }
-    
     private func createThumbnail(for asset: PHAsset) async {
         // Request the generation of a 256x256 thumbnail image.
         PHImageManager.default().requestImage(for: asset,

@@ -21,12 +21,18 @@ struct MainToolbar<CameraModel: Camera>: PlatformView {
 			ThumbnailButton(camera: camera)
                 // Hide the thumbnail button when a person interacts with capture controls.
                 .opacity(camera.prefersMinimizedUI ? 0 : 1)
+                // Hide it until the capture session runs, using a custom modifier.
+                .hidden(until: camera.status == .running)
             Spacer()
+            // The capture button stays visible. A capture that arrives before deferred start
+            // finishes is still honored, because the photo output enables responsive capture.
             CaptureButton(camera: camera)
             Spacer()
             SwitchCameraButton(camera: camera)
                 // Hide the camera selection when a person interacts with capture controls.
                 .opacity(camera.prefersMinimizedUI ? 0 : 1)
+                // Hide it until the capture session runs, using a custom modifier.
+                .hidden(until: camera.status == .running)
         }
         .foregroundColor(.white)
         .font(.system(size: 24))

@@ -7,7 +7,6 @@ A Camera implementation to use when working with SwiftUI previews.
 
 import Foundation
 import SwiftUI
-import AVFoundation
 
 @Observable
 class PreviewCameraModel: Camera {
@@ -16,20 +15,8 @@ class PreviewCameraModel: Camera {
     var prefersMinimizedUI = false
     var qualityPrioritization = QualityPrioritization.quality
     var shouldFlashScreen = false
-    var isReadyToCapture = true
     var isHDRVideoSupported = false
     var isHDRVideoEnabled = false
-
-    var isDeferredProcessingEnabled = true
-    var isFastCapturePrioritizationEnabled = true
-    var isResponsiveCaptureEnabled = true
-
-    var supportedPhotoDimensions: [CMVideoDimensions] = [
-        CMVideoDimensions(width: 1920, height: 1080),
-        CMVideoDimensions(width: 3264, height: 2448),
-        CMVideoDimensions(width: 4032, height: 3024)
-    ]
-    var maxPhotoDimensions = CMVideoDimensions(width: 4032, height: 3024)
     
     struct PreviewSourceStub: PreviewSource {
         // Stubbed out for test purposes.
@@ -75,10 +62,6 @@ class PreviewCameraModel: Camera {
     func capturePhoto() {
         logger.debug("Photo capture isn't implemented in PreviewCamera.")
     }
-
-    func selectMaxPhotoDimensions(_ dimensions: CMVideoDimensions) async {
-        maxPhotoDimensions = dimensions
-    }
     
     func toggleRecording() {
         logger.debug("Moving capture isn't implemented in PreviewCamera.")
@@ -87,8 +70,6 @@ class PreviewCameraModel: Camera {
     func focusAndExpose(at point: CGPoint) {
         logger.debug("Focus and expose isn't implemented in PreviewCamera.")
     }
-    
-    var recordingTime: TimeInterval { .zero }
     
     private func capabilities(for mode: CaptureMode) -> CaptureCapabilities {
         switch mode {

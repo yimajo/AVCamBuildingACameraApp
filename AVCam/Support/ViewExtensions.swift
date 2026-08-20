@@ -9,7 +9,6 @@ import SwiftUI
 import UIKit
 
 let largeButtonSize = CGSize(width: 64, height: 64)
-let smallButtonSize = CGSize(width: 32, height: 32)
 
 @MainActor
 protocol PlatformView: View {
@@ -22,32 +21,6 @@ protocol PlatformView: View {
 extension PlatformView {
     var isRegularSize: Bool { horizontalSizeClass == .regular && verticalSizeClass == .regular }
     var isCompactSize: Bool { horizontalSizeClass == .compact || verticalSizeClass == .compact }
-}
-
-/// A container view for the app's toolbars that lays the items out horizontally
-/// on iPhone and vertically on iPad and Mac Catalyst.
-struct AdaptiveToolbar<Content: View>: PlatformView {
-    
-    @Environment(\.verticalSizeClass) var verticalSizeClass
-    @Environment(\.horizontalSizeClass) var horizontalSizeClass
-    
-    private let horizontalSpacing: CGFloat
-    private let verticalSpacing: CGFloat
-    private let content: Content
-    
-    init(horizontalSpacing: CGFloat = 0.0, verticalSpacing: CGFloat = 0.0, @ViewBuilder content: () -> Content) {
-        self.content = content()
-        self.horizontalSpacing = horizontalSpacing
-        self.verticalSpacing = verticalSpacing
-    }
-    
-    var body: some View {
-        if isRegularSize {
-            VStack(spacing: verticalSpacing) { content }
-        } else {
-            HStack(spacing: horizontalSpacing) { content }
-        }
-    }
 }
 
 struct DefaultButtonStyle: ButtonStyle {
@@ -84,9 +57,13 @@ struct DefaultButtonStyle: ButtonStyle {
 }
 
 extension View {
-    func debugBorder(color: Color = .red) -> some View {
-        self
-            .border(color)
+    /// Hides this view until the capture session is running.
+    ///
+    /// The app applies this to its controls so that it doesn't show UI until it's
+    /// functional, and so the preview is the first thing to appear at launch.
+    func hidden(until isRunning: Bool) -> some View {
+        opacity(isRunning ? 1 : 0)
+            .animation(.easeIn(duration: 0.3), value: isRunning)
     }
 }
 

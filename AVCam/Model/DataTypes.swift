@@ -96,7 +96,6 @@ struct Movie: Sendable {
 struct PhotoFeatures {
     let isLivePhotoEnabled: Bool
     let qualityPrioritization: QualityPrioritization
-    let maxPhotoDimensions: CMVideoDimensions
 }
 
 /// A structure that represents the capture capabilities of `CaptureService` in
@@ -105,16 +104,13 @@ struct CaptureCapabilities {
 
     let isLivePhotoCaptureSupported: Bool
     let isHDRSupported: Bool
-    let supportedPhotoDimensions: [CMVideoDimensions]
-
+    
     init(isLivePhotoCaptureSupported: Bool = false,
-         isHDRSupported: Bool = false,
-         supportedPhotoDimensions: [CMVideoDimensions] = []) {
+         isHDRSupported: Bool = false) {
         self.isLivePhotoCaptureSupported = isLivePhotoCaptureSupported
         self.isHDRSupported = isHDRSupported
-        self.supportedPhotoDimensions = supportedPhotoDimensions
     }
-
+    
     static let unknown = CaptureCapabilities()
 }
 

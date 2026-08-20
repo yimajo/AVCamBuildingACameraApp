@@ -5,6 +5,7 @@ Abstract:
 A Locked Camera Capture extension for AVCam.
 */
 
+import ExtensionKit
 import Foundation
 import LockedCameraCapture
 import SwiftUI

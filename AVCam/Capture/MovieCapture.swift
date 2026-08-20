@@ -29,33 +29,20 @@ final class MovieCapture: OutputService {
     // A Boolean value that indicates whether the currently selected camera's
     // active format supports HDR.
     private var isHDRSupported = false
-    
+
     // MARK: - Capturing a movie
-    
+
     /// Starts movie recording.
     func startRecording() {
         // Return early if already recording.
         guard !movieOutput.isRecording else { return }
-        
-        guard let connection = movieOutput.connection(with: .video) else {
-            fatalError("Configuration error. No video connection found.")
-        }
 
-        // Configure connection for HEVC capture.
-        if movieOutput.availableVideoCodecTypes.contains(.hevc) {
-            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
-        }
-
-        // Enable video stabilization if the connection supports it.
-        if connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = .auto
-        }
-        
         // Start a timer to update the recording time.
         startMonitoringDuration()
-        
-        delegate = MovieCaptureDelegate()
-        movieOutput.startRecording(to: URL.movieFileURL, recordingDelegate: delegate!)
+
+        let delegate = MovieCaptureDelegate()
+        self.delegate = delegate
+        movieOutput.startRecording(to: URL.movieFileURL, recordingDelegate: delegate)
     }
     
     /// Stops movie recording.
@@ -113,6 +100,24 @@ final class MovieCapture: OutputService {
     func updateConfiguration(for device: AVCaptureDevice) {
         // The app supports HDR video capture if the active format supports it.
         isHDRSupported = device.activeFormat10BitVariant != nil
+
+        // The output has a video connection only while the session contains it, which is the
+        // case in video capture mode. Adding the output creates a new connection, so the service
+        // configures it here rather than when recording starts.
+        guard let connection = movieOutput.connection(with: .video) else { return }
+
+        // Configure the connection for HEVC capture.
+        if movieOutput.availableVideoCodecTypes.contains(.hevc) {
+            movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+        }
+
+        // Stabilize the video this output records. Stabilization crops the video to leave room to
+        // correct for camera motion, so configuring it here, rather than when recording starts,
+        // avoids changing the framing at the moment recording begins. Passing `auto` lets the
+        // system choose a mode that suits the active format and frame rate.
+        if connection.isVideoStabilizationSupported {
+            connection.preferredVideoStabilizationMode = .auto
+        }
     }
 
     // MARK: - Configuration
