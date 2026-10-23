@@ -25,7 +25,7 @@ struct CaptureModeView<CameraModel: Camera>: View {
                     .tag($0.rawValue)
             }
         }
-        .frame(width: 180)
+        .frame(maxWidth: 180)
         .pickerStyle(.segmented)
         .disabled(camera.captureActivity.isRecording)
         .onChange(of: direction) { _, _ in
@@ -40,6 +40,8 @@ struct CaptureModeView<CameraModel: Camera>: View {
         }
         // Hide the capture mode view when a person interacts with capture controls.
         .opacity(camera.prefersMinimizedUI ? 0 : 1)
+        // Hide it until the capture session runs, using a custom modifier.
+        .hidden(until: camera.status == .running)
     }
 }
 

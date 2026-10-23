@@ -8,18 +8,15 @@ A view that displays an appropriate capture button for the selected capture mode
 import SwiftUI
 
 /// A view that displays an appropriate capture button for the selected mode.
-@MainActor
 struct CaptureButton<CameraModel: Camera>: View {
     
     @State var camera: CameraModel
     @State var isRecording = false
     
-    private let mainButtonDimension: CGFloat = 68
-    
     var body: some View {
         captureButton
             .aspectRatio(1.0, contentMode: .fit)
-            .frame(width: mainButtonDimension)
+            .frame(width: .captureDiameter)
             // Respond to recording state changes that occur from hardware button presses.
             .onChange(of: camera.captureActivity.isRecording) { _, newValue in
                 // Ensure the button animation occurs when toggling recording state from a hardware button.
@@ -33,14 +30,10 @@ struct CaptureButton<CameraModel: Camera>: View {
     var captureButton: some View {
         switch camera.captureMode {
         case .photo:
-            if camera.isReadyToCapture {
-                PhotoCaptureButton {
-                    Task {
-                        await camera.capturePhoto()
-                    }
+            PhotoCaptureButton {
+                Task {
+                    await camera.capturePhoto()
                 }
-            } else {
-                BusyShutterButton()
             }
         case .video:
             MovieCaptureButton(isRecording: $isRecording) { _ in
@@ -52,7 +45,6 @@ struct CaptureButton<CameraModel: Camera>: View {
     }
 }
 
-#if targetEnvironment(simulator)
 #Preview("Photo") {
     CaptureButton(camera: PreviewCameraModel(captureMode: .photo))
 }
@@ -60,11 +52,9 @@ struct CaptureButton<CameraModel: Camera>: View {
 #Preview("Video") {
     CaptureButton(camera: PreviewCameraModel(captureMode: .video))
 }
-#endif
 
 private struct PhotoCaptureButton: View {
     private let action: () -> Void
-    private let lineWidth = CGFloat(4.0)
     
     init(action: @escaping () -> Void) {
         self.action = action
@@ -72,14 +62,14 @@ private struct PhotoCaptureButton: View {
     
     var body: some View {
         ZStack {
-            Circle()
-                .stroke(lineWidth: lineWidth)
-                .fill(.white)
+            // The bezel, which the inner circle covers all but the rim of.
+            Color.clear
+                .darkGlass(in: .circle)
             Button {
                 action()
             } label: {
                 Circle()
-                    .inset(by: lineWidth * 1.2)
+                    .inset(by: .bezelWidth)
                     .fill(.white)
             }
             .buttonStyle(PhotoButtonStyle())
@@ -98,7 +88,6 @@ private struct PhotoCaptureButton: View {
 private struct MovieCaptureButton: View {
     
     private let action: (Bool) -> Void
-    private let lineWidth = CGFloat(4.0)
     
     @Binding private var isRecording: Bool
     
@@ -109,9 +98,9 @@ private struct MovieCaptureButton: View {
     
     var body: some View {
         ZStack {
-            Circle()
-                .stroke(lineWidth: lineWidth)
-                .foregroundColor(Color.white)
+            // The bezel, which the inner shape covers all but the rim of.
+            Color.clear
+                .darkGlass(in: .circle)
             Button {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     isRecording.toggle()
@@ -120,7 +109,7 @@ private struct MovieCaptureButton: View {
             } label: {
                 GeometryReader { geometry in
                     RoundedRectangle(cornerRadius: geometry.size.width / (isRecording ? 4.0 : 2.0))
-                        .inset(by: lineWidth * 1.2)
+                        .inset(by: .bezelWidth)
                         .fill(.red)
                         .scaleEffect(isRecording ? 0.6 : 1.0)
                 }
@@ -132,32 +121,6 @@ private struct MovieCaptureButton: View {
     struct NoFadeButtonStyle: ButtonStyle {
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
-        }
-    }
-}
-
-private struct BusyShutterButton: View {
-    private let lineWidth = CGFloat(4.0)
-    @State private var rotation = 0.0
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(lineWidth: lineWidth)
-                .fill(.white.opacity(0.3))
-            Circle()
-                .trim(from: 0, to: 0.3)
-                .stroke(style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .fill(.white)
-                .rotationEffect(.degrees(rotation))
-            Circle()
-                .inset(by: lineWidth * 1.2)
-                .fill(.white.opacity(0.3))
-        }
-        .onAppear {
-            withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) {
-                rotation = 360
-            }
         }
     }
 }

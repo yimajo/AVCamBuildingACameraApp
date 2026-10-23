@@ -8,7 +8,7 @@ A structure that provides camera state to share between the app and the extensio
 import os
 import Foundation
 
-struct CameraState: Codable {
+nonisolated struct CameraState: Codable {
     
     var isLivePhotoEnabled = true {
         didSet { save() }

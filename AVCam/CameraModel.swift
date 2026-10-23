@@ -6,8 +6,6 @@ An object that provides the interface to the features of the camera.
 */
 
 import SwiftUI
-import Combine
-import AVFoundation
 
 /// An object that provides the interface to the features of the camera.
 ///
@@ -17,7 +15,6 @@ import AVFoundation
 ///
 /// For SwiftUI previews and Simulator, the app uses `PreviewCameraModel` instead.
 ///
-@MainActor
 @Observable
 final class CameraModel: Camera {
     
@@ -38,9 +35,6 @@ final class CameraModel: Camera {
     
     /// A Boolean value that indicates whether to show visual feedback when capture begins.
     private(set) var shouldFlashScreen = false
-
-    /// A Boolean value that indicates whether the camera is ready to capture a new photo.
-    private(set) var isReadyToCapture = true
     
     /// A thumbnail for the last captured photo or video.
     private(set) var thumbnail: CGImage?
@@ -53,12 +47,6 @@ final class CameraModel: Camera {
     
     /// A Boolean that indicates whether the camera supports HDR video recording.
     private(set) var isHDRVideoSupported = false
-
-    /// The available photo dimensions for the current device.
-    private(set) var supportedPhotoDimensions: [CMVideoDimensions] = []
-
-    /// The user-selected max photo dimensions.
-    var maxPhotoDimensions: CMVideoDimensions = .zero
     
     /// An object that saves captured media to a person's Photos library.
     private let mediaLibrary = MediaLibrary()
@@ -68,6 +56,12 @@ final class CameraModel: Camera {
     
     /// Persistent state shared between the app and capture extension.
     private var cameraState = CameraState()
+
+    // The task that applies the thumbnails the media library generates.
+    private var thumbnailTask: Task<Void, Never>?
+
+    // The task that applies the events the capture service reports.
+    private var captureEventTask: Task<Void, Never>?
     
     init() {
         //
@@ -110,7 +104,11 @@ final class CameraModel: Camera {
     /// A value that indicates the mode of capture for the camera.
     var captureMode = CaptureMode.photo {
         didSet {
-            guard status == .running else { return }
+            // Ignore a write that leaves the mode unchanged. The app resynchronizes its
+            // persistent state whenever it becomes active, which reassigns this property
+            // with the value it already has, and reconfiguring the session for the mode
+            // it's already in fails when it tries to add an output the session holds.
+            guard status == .running, captureMode != oldValue else { return }
             Task {
                 isSwitchingModes = true
                 defer { isSwitchingModes = false }
@@ -130,30 +128,12 @@ final class CameraModel: Camera {
     }
     
     // MARK: - Photo capture
-
-    /// Selects the maximum photo dimensions, switching to the wide-angle camera if needed.
-    func selectMaxPhotoDimensions(_ dimensions: CMVideoDimensions) async {
-        await captureService.switchToDeviceSupportingDimensions(dimensions)
-        maxPhotoDimensions = dimensions
-        await preparePhotoCapture()
-    }
-
-    private var currentPhotoFeatures: PhotoFeatures {
-        PhotoFeatures(
-            isLivePhotoEnabled: isLivePhotoEnabled,
-            qualityPrioritization: qualityPrioritization,
-            maxPhotoDimensions: maxPhotoDimensions
-        )
-    }
-
-    private func preparePhotoCapture() async {
-        await captureService.prepareForCapture(with: currentPhotoFeatures)
-    }
-
+    
     /// Captures a photo and writes it to the user's Photos library.
     func capturePhoto() async {
         do {
-            let photo = try await captureService.capturePhoto(with: currentPhotoFeatures)
+            let photoFeatures = PhotoFeatures(isLivePhotoEnabled: isLivePhotoEnabled, qualityPrioritization: qualityPrioritization)
+            let photo = try await captureService.capturePhoto(with: photoFeatures)
             try await mediaLibrary.save(photo: photo)
         } catch {
             self.error = error
@@ -175,31 +155,7 @@ final class CameraModel: Camera {
             cameraState.qualityPrioritization = qualityPrioritization
         }
     }
-
-    /// A Boolean value that indicates whether deferred photo processing is enabled.
-    var isDeferredProcessingEnabled = true {
-        didSet {
-            guard status == .running else { return }
-            Task { await captureService.setDeferredProcessingEnabled(isDeferredProcessingEnabled) }
-        }
-    }
-
-    /// A Boolean value that indicates whether fast capture prioritization is enabled.
-    var isFastCapturePrioritizationEnabled = true {
-        didSet {
-            guard status == .running else { return }
-            Task { await captureService.setFastCapturePrioritizationEnabled(isFastCapturePrioritizationEnabled) }
-        }
-    }
-
-    /// A Boolean value that indicates whether responsive shutter is enabled.
-    var isResponsiveCaptureEnabled = true {
-        didSet {
-            guard status == .running else { return }
-            Task { await captureService.setResponsiveCaptureEnabled(isResponsiveCaptureEnabled) }
-        }
-    }
-
+    
     /// Performs a focus and expose operation at the specified screen point.
     func focusAndExpose(at point: CGPoint) async {
         await captureService.focusAndExpose(at: point)
@@ -217,7 +173,10 @@ final class CameraModel: Camera {
     /// A Boolean value that indicates whether the camera captures video in HDR format.
     var isHDRVideoEnabled = false {
         didSet {
-            guard status == .running, captureMode == .video else { return }
+            // Skip an unchanged write, which the resynchronization above also produces.
+            // Reconfiguring the session for a setting it already has costs a format
+            // change for no reason.
+            guard status == .running, captureMode == .video, isHDRVideoEnabled != oldValue else { return }
             Task {
                 await captureService.setHDRVideoEnabled(isHDRVideoEnabled)
                 // Update the persistent state value.
@@ -228,17 +187,18 @@ final class CameraModel: Camera {
     
     /// Toggles the state of recording.
     func toggleRecording() async {
-        switch await captureService.captureActivity {
-        case .movieCapture:
+        // Ask the capture service whether it's recording rather than reading its
+        // capture activity. The activity reaches this object asynchronously, so acting
+        // on it risks starting a second recording or stopping one that never began.
+        if await captureService.isRecording {
             do {
-                // If currently recording, stop the recording and write the movie to the library.
+                // Stop the recording and write the movie to the library.
                 let movie = try await captureService.stopRecording()
                 try await mediaLibrary.save(movie: movie)
             } catch {
                 self.error = error
             }
-        default:
-            // In any other case, start recording.
+        } else {
             await captureService.startRecording()
         }
     }
@@ -247,52 +207,61 @@ final class CameraModel: Camera {
     
     // Set up camera's state observations.
     private func observeState() {
-        Task {
+        // Observe only once. Both sequences below are single-consumer, so a second
+        // call would split their values between two tasks rather than deliver to
+        // both, and would leave the first pair running with nothing reading them.
+        guard captureEventTask == nil else { return }
+
+        // Capture the sequences instead of reaching through `self` inside the
+        // tasks, and hold `self` weakly. Both sequences stay open for as long as
+        // their source lives, so a strong capture would keep this object alive
+        // with them.
+        let thumbnails = mediaLibrary.thumbnails
+        thumbnailTask = Task { [weak self] in
             // Await new thumbnails that the media library generates when saving a file.
-            for await thumbnail in mediaLibrary.thumbnails.compactMap({ $0 }) {
+            for await thumbnail in thumbnails.compactMap({ $0 }) {
+                guard let self else { break }
                 self.thumbnail = thumbnail
             }
         }
-        
-        Task {
-            // Await new capture activity values from the capture service.
-            for await activity in await captureService.$captureActivity.values {
-                if activity.willCapture {
-                    // Flash the screen to indicate capture is starting.
-                    flashScreen()
-                } else {
-                    // Forward the activity to the UI.
-                    captureActivity = activity
-                }
-            }
-        }
-        
-        Task {
-            // Await updates to the capabilities that the capture service advertises.
-            for await capabilities in await captureService.$captureCapabilities.values {
-                isHDRVideoSupported = capabilities.isHDRSupported
-                cameraState.isVideoHDRSupported = capabilities.isHDRSupported
-                // Update available photo dimensions and validate the current selection.
-                supportedPhotoDimensions = capabilities.supportedPhotoDimensions
-                if !capabilities.supportedPhotoDimensions.contains(maxPhotoDimensions) {
-                    maxPhotoDimensions = capabilities.supportedPhotoDimensions.first ?? .zero
-                }
-            }
-        }
-        
-        Task {
-            // Await updates to a person's interaction with the Camera Control HUD.
-            for await isShowingFullscreenControls in await captureService.$isShowingFullscreenControls.values {
-                withAnimation {
-                    // Prefer showing a minimized UI when capture controls enter a fullscreen appearance.
-                    prefersMinimizedUI = isShowingFullscreenControls
-                }
-            }
-        }
 
-        Task {
-            for await readiness in await captureService.$captureReadiness.values {
-                isReadyToCapture = readiness == .ready
+        let captureEvents = captureService.captureEvents
+        captureEventTask = Task { [weak self] in
+            // Await the changes the capture service reports as it runs.
+            for await event in captureEvents {
+                guard let self else { break }
+                apply(event)
+            }
+        }
+    }
+
+    // Applies a change that the capture service reports.
+    private func apply(_ event: CaptureEvent) {
+        switch event {
+        case .activity(let activity):
+            if activity.willCapture {
+                // Flash the screen to indicate capture is starting.
+                flashScreen()
+            } else {
+                // Forward the activity to the UI.
+                captureActivity = activity
+            }
+        case .capabilities(let capabilities):
+            isHDRVideoSupported = capabilities.isHDRSupported
+            cameraState.isVideoHDRSupported = capabilities.isHDRSupported
+        case .fullscreenControls(let isShowing):
+            withAnimation {
+                // Prefer showing a minimized UI when capture controls enter a fullscreen appearance.
+                prefersMinimizedUI = isShowing
+            }
+        case .interruption(let isInterrupted):
+            // Move only between these two statuses. An interruption neither causes nor
+            // clears an authorization problem or a failure to start, so it must not
+            // overwrite those.
+            if isInterrupted, status == .running {
+                status = .interrupted
+            } else if !isInterrupted, status == .interrupted {
+                status = .running
             }
         }
     }

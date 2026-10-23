@@ -6,35 +6,36 @@ An object that retrieves camera and microphone devices.
 */
 
 import AVFoundation
-import Combine
 
 /// An object that retrieves camera and microphone devices.
-final class DeviceLookup {
+nonisolated final class DeviceLookup {
     
     // Discovery sessions to find the front and back cameras, and external cameras in iPadOS.
     private let frontCameraDiscoverySession: AVCaptureDevice.DiscoverySession
     private let backCameraDiscoverySession: AVCaptureDevice.DiscoverySession
-    private let externalCameraDiscoverSession: AVCaptureDevice.DiscoverySession
+    private let externalCameraDiscoverySession: AVCaptureDevice.DiscoverySession
     
     init() {
-        backCameraDiscoverySession = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInDualCamera, .builtInWideAngleCamera],
+        backCameraDiscoverySession = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInDualCamera,
+                                                                                    .builtInWideAngleCamera],
                                                                       mediaType: .video,
                                                                       position: .back)
-        frontCameraDiscoverySession = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.builtInTrueDepthCamera, .builtInWideAngleCamera, .builtInUltraWideCamera],
-            mediaType: .video,
-            position: .front)
-        externalCameraDiscoverSession = AVCaptureDevice.DiscoverySession(deviceTypes: [.external],
-                                                                         mediaType: .video,
-                                                                         position: .unspecified)
+        frontCameraDiscoverySession = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInTrueDepthCamera,
+                                                                                    .builtInWideAngleCamera],
+                                                                       mediaType: .video,
+                                                                       position: .front)
+        externalCameraDiscoverySession = AVCaptureDevice.DiscoverySession(deviceTypes: [.external],
+                                                                          mediaType: .video,
+                                                                          position: .unspecified)
         
-        // If the host doesn't currently define a system-preferred camera device, set the user's preferred selection to the back camera.
+        // If the host doesn't currently define a system-preferred camera device,
+        // set the user's preferred selection to the back camera.
         if AVCaptureDevice.systemPreferredCamera == nil {
             AVCaptureDevice.userPreferredCamera = backCameraDiscoverySession.devices.first
         }
     }
     
-    /// Returns the system-preferred camera for the host system.
+    /// The system-preferred camera for the host.
     var defaultCamera: AVCaptureDevice {
         get throws {
             guard let videoDevice = AVCaptureDevice.systemPreferredCamera else {
@@ -44,7 +45,7 @@ final class DeviceLookup {
         }
     }
     
-    /// Returns the default microphone for the device on which the app runs.
+    /// The default microphone for the device the app runs on.
     var defaultMic: AVCaptureDevice {
         get throws {
             guard let audioDevice = AVCaptureDevice.default(for: .audio) else {
@@ -54,17 +55,10 @@ final class DeviceLookup {
         }
     }
     
-    func allCameras(for position: AVCaptureDevice.Position) -> [AVCaptureDevice] {
-        switch position {
-        case .back:
-            return backCameraDiscoverySession.devices
-        case .front:
-            return frontCameraDiscoverySession.devices
-        default:
-            return []
-        }
-    }
-
+    /// The cameras the host currently provides, at most one for each position.
+    ///
+    /// This queries the discovery sessions on every access, because a person can connect or
+    /// disconnect an external camera while the app runs.
     var cameras: [AVCaptureDevice] {
         // Populate the cameras array with the available cameras.
         var cameras: [AVCaptureDevice] = []
@@ -75,15 +69,9 @@ final class DeviceLookup {
             cameras.append(frontCamera)
         }
         // iPadOS supports connecting external cameras.
-        if let externalCamera = externalCameraDiscoverSession.devices.first {
+        if let externalCamera = externalCameraDiscoverySession.devices.first {
             cameras.append(externalCamera)
         }
-        
-#if !targetEnvironment(simulator)
-        if cameras.isEmpty {
-            fatalError("No camera devices are found on this system.")
-        }
-#endif
         return cameras
     }
 }

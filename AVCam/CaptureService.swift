@@ -6,25 +6,40 @@ An object that manages a capture session and its inputs and outputs.
 */
 
 import Foundation
+// AVFoundation's capture classes predate `Sendable` and don't declare it, yet this
+// actor moves them across isolation boundaries: it hands the active
+// `AVCaptureDevice` to the main-actor rotation observer, and passes a device to
+// `NotificationCenter` to watch for subject-area changes. Both uses are safe, so
+// this import treats the missing conformances as the pre-concurrency detail they
+// are rather than claiming safety at each call site.
 @preconcurrency import AVFoundation
-import Combine
 
 /// An actor that manages the capture pipeline, which includes the capture session, device inputs, and capture outputs.
 /// The app defines it as an `actor` type to ensure that all camera operations happen off of the `@MainActor`.
 actor CaptureService {
     
     /// A value that indicates whether the capture service is idle or capturing a photo or movie.
-    @Published private(set) var captureActivity: CaptureActivity = .idle
+    private(set) var captureActivity: CaptureActivity = .idle {
+        didSet { eventContinuation.yield(.activity(captureActivity)) }
+    }
     /// A value that indicates the current capture capabilities of the service.
-    @Published private(set) var captureCapabilities = CaptureCapabilities.unknown
-    /// A value that indicates whether the photo output is ready for a new capture.
-    @Published private(set) var captureReadiness: AVCapturePhotoOutput.CaptureReadiness = .sessionNotRunning
+    private(set) var captureCapabilities = CaptureCapabilities.unknown {
+        didSet { eventContinuation.yield(.capabilities(captureCapabilities)) }
+    }
     /// A Boolean value that indicates whether a higher priority event, like receiving a phone call, interrupts the app.
-    @Published private(set) var isInterrupted = false
+    private(set) var isInterrupted = false {
+        didSet { eventContinuation.yield(.interruption(isInterrupted: isInterrupted)) }
+    }
     /// A Boolean value that indicates whether the user enables HDR video capture.
-    @Published var isHDRVideoEnabled = false
+    var isHDRVideoEnabled = false
     /// A Boolean value that indicates whether capture controls are in a fullscreen appearance.
-    @Published var isShowingFullscreenControls = false
+    private(set) var isShowingFullscreenControls = false {
+        didSet { eventContinuation.yield(.fullscreenControls(isShowing: isShowingFullscreenControls)) }
+    }
+
+    /// An asynchronous sequence of the changes this service reports as it runs.
+    nonisolated let captureEvents: AsyncStream<CaptureEvent>
+    nonisolated private let eventContinuation: AsyncStream<CaptureEvent>.Continuation
     
     /// A type that connects a preview destination with the capture session.
     nonisolated let previewSource: PreviewSource
@@ -53,9 +68,20 @@ actor CaptureService {
     // An object that monitors the state of the system-preferred camera.
     private let systemPreferredCamera = SystemPreferredCameraObserver()
     
-    // An object that monitors video device rotations.
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator!
-    private var rotationObservers = [AnyObject]()
+    // An object that monitors rotation of the selected camera.
+    private let rotationObserver = RotationObserver()
+
+    // The most recent angle to apply to the video connection of each capture output.
+    private var captureRotationAngle = CGFloat.zero
+
+    // The task that applies the angles the rotation observer provides.
+    private var rotationTask: Task<Void, Never>?
+
+    // The tasks that forward capture activity from the output services.
+    private var activityTasks: [Task<Void, Never>] = []
+
+    // The task that forwards the capture controls' fullscreen appearance.
+    private var controlsTask: Task<Void, Never>?
     
     // A Boolean value that indicates whether the actor finished its required configuration.
     private var isSetUp = false
@@ -75,8 +101,20 @@ actor CaptureService {
     }
     
     init() {
+        // Buffer every event instead of retaining only the most recent one. An
+        // activity value that reports the start of a capture is momentary, and
+        // coalescing would drop it in favor of an unrelated event.
+        let (captureEvents, continuation) = AsyncStream<CaptureEvent>.makeStream(
+            bufferingPolicy: .unbounded)
+        self.captureEvents = captureEvents
+        eventContinuation = continuation
         // Create a source object to connect the preview view with the capture session.
-        previewSource = DefaultPreviewSource(session: captureSession)
+        // The source also provides the preview layer to the rotation observer.
+        previewSource = DefaultPreviewSource(session: captureSession, rotationObserver: rotationObserver)
+    }
+
+    deinit {
+        eventContinuation.finish()
     }
     
     // MARK: - Authorization
@@ -107,6 +145,10 @@ actor CaptureService {
         guard await isAuthorized, !captureSession.isRunning else { return }
         // Configure the session and start it.
         try setUpSession()
+        // Monitor rotation of the selected camera. Creating a coordinator needs
+        // the main thread, and blocks the caller to reach it, so the observer
+        // owns that work on the main actor.
+        await rotationObserver.setDevice(currentDevice)
         captureSession.startRunning()
     }
     
@@ -120,6 +162,7 @@ actor CaptureService {
         observeOutputServices()
         observeNotifications()
         observeCaptureControlsState()
+        observeRotationChanges()
         
         do {
             // Retrieve the default camera and microphone.
@@ -135,11 +178,19 @@ actor CaptureService {
 
             // Configure the session preset based on the current capture mode.
             captureSession.sessionPreset = captureMode == .photo ? .photo : .high
+
+            // Deferred start brings up the preview first, and prepares the capture outputs a moment
+            // later. An app that links the iOS 26 SDK gets this behavior by default; these
+            // assignments show the properties that control it.
+            captureSession.automaticallyRunsDeferredStart = true
+
             // Add the photo capture output as the default output type.
+            photoCapture.output.isDeferredStartEnabled = photoCapture.output.isDeferredStartSupported
             try addOutput(photoCapture.output)
-            // If the capture mode is set to Video, add a movie capture output.
+            // If the capture mode is set to `video`, add a movie capture output.
             if captureMode == .video {
                 // Add the movie output as the default output type.
+                movieCapture.output.isDeferredStartEnabled = movieCapture.output.isDeferredStartSupported
                 try addOutput(movieCapture.output)
                 setHDRVideoEnabled(isHDRVideoEnabled)
             }
@@ -148,8 +199,6 @@ actor CaptureService {
             configureControls(for: defaultCamera)
             // Monitor the system-preferred camera state.
             monitorSystemPreferredCamera()
-            // Configure a rotation coordinator for the default video device.
-            createRotationCoordinator(for: defaultCamera)
             // Observe changes to the default camera's subject area.
             observeSubjectAreaChanges(of: defaultCamera)
             // Update the service's advertised capabilities.
@@ -177,6 +226,9 @@ actor CaptureService {
     private func addOutput(_ output: AVCaptureOutput) throws {
         if captureSession.canAddOutput(output) {
             captureSession.addOutput(output)
+            // Adding an output connects it with a default rotation angle, so
+            // apply the current one.
+            applyCaptureRotationAngle()
         } else {
             throw CameraError.addOutputFailed
         }
@@ -293,37 +345,46 @@ actor CaptureService {
     /// The app calls this method in response to the user tapping the button in the UI to change cameras.
     /// The implementation switches between the front and back cameras and, in iPadOS,
     /// connected external cameras.
-    func selectNextVideoDevice() {
+    func selectNextVideoDevice() async {
         // The array of available video capture devices.
         let videoDevices = deviceLookup.cameras
 
-        // Find the index of the currently selected video device.
+        // A host that reports no cameras has nothing to switch to.
+        guard !videoDevices.isEmpty else { return }
+
+        // Determine the index of the currently selected device.
         let selectedIndex = videoDevices.firstIndex(of: currentDevice) ?? 0
-        // Get the next index.
-        var nextIndex = selectedIndex + 1
-        // Wrap around if the next index is invalid.
-        if nextIndex == videoDevices.endIndex {
-            nextIndex = 0
-        }
-        
+        // Cycling past the last camera returns to the first.
+        let nextIndex = (selectedIndex + 1) % videoDevices.count
+
         let nextDevice = videoDevices[nextIndex]
         // Change the session's active capture device.
-        changeCaptureDevice(to: nextDevice)
-        
+        await changeCaptureDevice(to: nextDevice)
+
         // The app only calls this method in response to the user requesting to switch cameras.
         // Set the new selection as the user's preferred camera.
         AVCaptureDevice.userPreferredCamera = nextDevice
     }
-    
+
     // Changes the device the service uses for video capture.
-    private func changeCaptureDevice(to device: AVCaptureDevice) {
+    private func changeCaptureDevice(to device: AVCaptureDevice) async {
+        // Reconfigure the session to use the new device.
+        reconnectVideoInput(for: device)
+        // Monitor rotation of the new device on the main actor, which keeps the
+        // coordinator's initializer from blocking this one. Do it after
+        // committing the configuration.
+        await rotationObserver.setDevice(currentDevice)
+    }
+
+    // Connects the specified device to the capture session as its video input.
+    private func reconnectVideoInput(for device: AVCaptureDevice) {
         // The service must have a valid video input prior to calling this method.
         guard let currentInput = activeVideoInput else { fatalError() }
-        
+
         // Bracket the following configuration in a begin/commit configuration pair.
         captureSession.beginConfiguration()
         defer { captureSession.commitConfiguration() }
-        
+
         // Remove the existing video input before attempting to connect a new one.
         captureSession.removeInput(currentInput)
         do {
@@ -331,8 +392,6 @@ actor CaptureService {
             activeVideoInput = try addInput(for: device)
             // Configure capture controls for new device selection.
             configureControls(for: device)
-            // Configure a new rotation coordinator for the new device.
-            createRotationCoordinator(for: device)
             // Register for device observations.
             observeSubjectAreaChanges(of: device)
             // Update the service's advertised capabilities.
@@ -356,57 +415,44 @@ actor CaptureService {
                 // If the SPC isn't the currently selected camera, attempt to change to that device.
                 if let camera, currentDevice != camera {
                     logger.debug("Switching camera selection to the system-preferred camera.")
-                    changeCaptureDevice(to: camera)
+                    await changeCaptureDevice(to: camera)
                 }
             }
         }
     }
     
     // MARK: - Rotation handling
-    
-    /// Create a new rotation coordinator for the specified device and observe its state to monitor rotation changes.
-    private func createRotationCoordinator(for device: AVCaptureDevice) {
-        // Create a new rotation coordinator for this device.
-        rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: videoPreviewLayer)
-        
-        // Set initial rotation state on the preview and output connections.
-        updatePreviewRotation(rotationCoordinator.videoRotationAngleForHorizonLevelPreview)
-        updateCaptureRotation(rotationCoordinator.videoRotationAngleForHorizonLevelCapture)
-        
-        // Cancel previous observations.
-        rotationObservers.removeAll()
-        
-        // Add observers to monitor future changes.
-        rotationObservers.append(
-            rotationCoordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: .new) { [weak self] _, change in
-                guard let self, let angle = change.newValue else { return }
-                // Update the capture preview rotation.
-                Task { await self.updatePreviewRotation(angle) }
+
+    /// Observe the angles that keep captured media horizon-level.
+    ///
+    /// A single task consumes the sequence, which keeps the angles in the order
+    /// the rotation observer provides them.
+    private func observeRotationChanges() {
+        // Hold `self` weakly, because the stream stays open for as long as the
+        // observer lives.
+        let captureAngles = rotationObserver.captureAngles
+        rotationTask = Task { [weak self] in
+            for await angle in captureAngles {
+                guard let self else { break }
+                await self.setCaptureRotationAngle(angle)
             }
-        )
-        
-        rotationObservers.append(
-            rotationCoordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: .new) { [weak self] _, change in
-                guard let self, let angle = change.newValue else { return }
-                // Update the capture preview rotation.
-                Task { await self.updateCaptureRotation(angle) }
-            }
-        )
-    }
-    
-    private func updatePreviewRotation(_ angle: CGFloat) {
-        let connection = videoPreviewLayer.connection
-        Task { @MainActor in
-            // Set initial rotation angle on the video preview.
-            connection?.videoRotationAngle = angle
         }
     }
-    
-    private func updateCaptureRotation(_ angle: CGFloat) {
-        // Update the orientation for all output services.
-        outputServices.forEach { $0.setVideoRotationAngle(angle) }
+
+    // Stores the angle the rotation observer provides, then applies it to the
+    // current outputs.
+    private func setCaptureRotationAngle(_ angle: CGFloat) {
+        captureRotationAngle = angle
+        applyCaptureRotationAngle()
     }
-    
+
+    // Applies the current rotation angle to the video connection of each capture output.
+    private func applyCaptureRotationAngle() {
+        for service in outputServices {
+            service.setVideoRotationAngle(captureRotationAngle)
+        }
+    }
+
     private var videoPreviewLayer: AVCaptureVideoPreviewLayer {
         // Access the capture session's connected preview layer.
         guard let previewLayer = captureSession.connections.compactMap({ $0.videoPreviewLayer }).first else {
@@ -414,9 +460,9 @@ actor CaptureService {
         }
         return previewLayer
     }
-    
+
     // MARK: - Automatic focus and exposure
-    
+
     /// Performs a one-time automatic focus and expose operation.
     ///
     /// The app calls this method as the result of a person tapping on the preview area.
@@ -476,79 +522,27 @@ actor CaptureService {
     func capturePhoto(with features: PhotoFeatures) async throws -> Photo {
         try await photoCapture.capturePhoto(with: features)
     }
-
-    func prepareForCapture(with features: PhotoFeatures) {
-        photoCapture.prepareForCapture(with: features)
-    }
-
-    /// Switches to a camera or format that supports the requested dimensions if the current configuration doesn't.
-    func switchToDeviceSupportingDimensions(_ dimensions: CMVideoDimensions) {
-        let currentDimensions = currentDevice.activeFormat.supportedMaxPhotoDimensions
-        if currentDimensions.contains(dimensions) { return }
-
-        // Check if a different format on the current device supports the dimensions.
-        if let format = currentDevice.formats.first(where: {
-            $0.isHighestPhotoQualitySupported && $0.supportedMaxPhotoDimensions.contains(dimensions)
-        }) {
-            captureSession.beginConfiguration()
-            defer { captureSession.commitConfiguration() }
-            do {
-                try currentDevice.lockForConfiguration()
-                currentDevice.activeFormat = format
-                currentDevice.unlockForConfiguration()
-                updateCaptureCapabilities()
-            } catch {
-                logger.error("Unable to switch format: \(error)")
-            }
-            return
-        }
-
-        // Check if another camera supports the dimensions.
-        for camera in deviceLookup.allCameras(for: currentDevice.position) where camera != currentDevice {
-            let supportsInAnyPhotoFormat = camera.formats.contains { format in
-                format.isHighestPhotoQualitySupported && format.supportedMaxPhotoDimensions.contains(dimensions)
-            }
-            if supportsInAnyPhotoFormat {
-                changeCaptureDevice(to: camera)
-                return
-            }
-        }
-    }
-
-    func setDeferredProcessingEnabled(_ enabled: Bool) {
-        photoCapture.isDeferredProcessingEnabled = enabled
-        reconfigurePhotoOutputFeatures()
-    }
-
-    func setFastCapturePrioritizationEnabled(_ enabled: Bool) {
-        photoCapture.isFastCapturePrioritizationEnabled = enabled
-        reconfigurePhotoOutputFeatures()
-    }
-
-    func setResponsiveCaptureEnabled(_ enabled: Bool) {
-        photoCapture.isResponsiveCaptureEnabled = enabled
-        reconfigurePhotoOutputFeatures()
-    }
-
-    private func reconfigurePhotoOutputFeatures() {
-        let output = photoCapture.output
-        output.isResponsiveCaptureEnabled = photoCapture.isResponsiveCaptureEnabled && output.isResponsiveCaptureSupported
-        output.isFastCapturePrioritizationEnabled = photoCapture.isFastCapturePrioritizationEnabled && output.isFastCapturePrioritizationSupported
-        output.isAutoDeferredPhotoDeliveryEnabled = photoCapture.isDeferredProcessingEnabled && output.isAutoDeferredPhotoDeliverySupported
-    }
-
+    
     // MARK: - Movie capture
+
+    /// A Boolean value that indicates whether the service is recording a movie.
+    ///
+    /// Callers that decide whether to start or stop a recording read this rather than
+    /// `captureActivity`, because this reports the movie output's own state instead of
+    /// a value that reaches observers asynchronously.
+    var isRecording: Bool { movieCapture.isRecording }
+
     /// Starts recording video. The video records until the user stops recording,
     /// which calls the following `stopRecording()` method.
     func startRecording() {
         movieCapture.startRecording()
     }
-    
+
     /// Stops the recording and returns the captured movie.
     func stopRecording() async throws -> Movie {
         try await movieCapture.stopRecording()
     }
-    
+
     /// Sets whether the app captures HDR video.
     func setHDRVideoEnabled(_ isEnabled: Bool) {
         // Bracket the following configuration in a begin/commit configuration pair.
@@ -582,40 +576,47 @@ actor CaptureService {
         // Set the capture service's capabilities for the selected mode.
         switch captureMode {
         case .photo:
-            var capabilities = photoCapture.capabilities
-            // Collect dimensions from all cameras and photo formats for the current position.
-            var allDimensions = Set<CMVideoDimensions>()
-            for camera in deviceLookup.allCameras(for: currentDevice.position) {
-                for format in camera.formats where format.isHighestPhotoQualitySupported {
-                    allDimensions.formUnion(format.supportedMaxPhotoDimensions)
-                }
-            }
-            let sorted = allDimensions.sorted(by: <)
-            var seenLabels = Set<String>()
-            let merged = sorted.filter { seenLabels.insert($0.displayString).inserted }
-            capabilities = CaptureCapabilities(
-                isLivePhotoCaptureSupported: capabilities.isLivePhotoCaptureSupported,
-                supportedPhotoDimensions: merged
-            )
-            captureCapabilities = capabilities
+            captureCapabilities = photoCapture.capabilities
         case .video:
             captureCapabilities = movieCapture.capabilities
         }
     }
     
-    /// Merge the `captureActivity` values of the photo and movie capture services,
-    /// and assign the value to the actor's property.`
+    /// Forward the `captureActivity` of the photo and movie capture services to
+    /// this actor's property.
+    ///
+    /// One task per service, because each reports independently and the actor only
+    /// needs the most recent value from either.
     private func observeOutputServices() {
-        Publishers.Merge(photoCapture.$captureActivity, movieCapture.$captureActivity)
-            .assign(to: &$captureActivity)
-        photoCapture.$captureReadiness
-            .assign(to: &$captureReadiness)
+        for activities in outputServices.map(\.captureActivities) {
+            activityTasks.append(Task { [weak self] in
+                for await activity in activities {
+                    guard let self else { break }
+                    await self.setCaptureActivity(activity)
+                }
+            })
+        }
+    }
+
+    // Stores the activity an output service reports.
+    private func setCaptureActivity(_ activity: CaptureActivity) {
+        captureActivity = activity
     }
     
     /// Observe when capture control enter and exit a fullscreen appearance.
     private func observeCaptureControlsState() {
-        controlsDelegate.$isShowingFullscreenControls
-            .assign(to: &$isShowingFullscreenControls)
+        let appearances = controlsDelegate.fullscreenAppearances
+        controlsTask = Task { [weak self] in
+            for await isShowing in appearances {
+                guard let self else { break }
+                await self.setShowingFullscreenControls(isShowing)
+            }
+        }
+    }
+
+    // Stores whether the capture controls show a fullscreen appearance.
+    private func setShowingFullscreenControls(_ isShowing: Bool) {
+        isShowingFullscreenControls = isShowing
     }
     
     /// Observe capture-related notifications.
@@ -650,9 +651,28 @@ actor CaptureService {
     }
 }
 
-class CaptureControlsDelegate: NSObject, AVCaptureSessionControlsDelegate {
-    
-    @Published private(set) var isShowingFullscreenControls = false
+nonisolated class CaptureControlsDelegate: NSObject, AVCaptureSessionControlsDelegate {
+
+    private(set) var isShowingFullscreenControls = false {
+        didSet { fullscreenContinuation.yield(isShowingFullscreenControls) }
+    }
+
+    /// An asynchronous sequence of whether the controls show a fullscreen appearance.
+    let fullscreenAppearances: AsyncStream<Bool>
+    private let fullscreenContinuation: AsyncStream<Bool>.Continuation
+
+    override init() {
+        // Retain only the most recent appearance.
+        let (appearances, continuation) = AsyncStream<Bool>.makeStream(
+            bufferingPolicy: .bufferingNewest(1))
+        fullscreenAppearances = appearances
+        fullscreenContinuation = continuation
+        super.init()
+    }
+
+    deinit {
+        fullscreenContinuation.finish()
+    }
 
     func sessionControlsDidBecomeActive(_ session: AVCaptureSession) {
         logger.debug("Capture controls active.")

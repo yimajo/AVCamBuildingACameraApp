@@ -24,7 +24,7 @@ struct StatusOverlayView: View {
                 .foregroundColor(color == .yellow ? .init(white: 0.25) : .white)
 				.padding()
 				.background(color)
-				.cornerRadius(8.0)
+				.clipShape(.rect(cornerRadius: 8))
                 .frame(maxWidth: 600)
 		}
 	}

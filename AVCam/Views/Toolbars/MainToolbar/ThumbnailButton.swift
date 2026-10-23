@@ -18,23 +18,37 @@ struct ThumbnailButton<CameraModel: Camera>: View {
     @State private var selectedItems: [PhotosPickerItem] = []
 	
     var body: some View {
-        PhotosPicker( selection: $selectedItems, matching: .images, photoLibrary: .shared()) {
-            thumbnail
+        // Read the thumbnail before building the picker. Its label closure is
+        // `@Sendable`, so the closure can't reach the camera's main actor-isolated
+        // state itself.
+        let thumbnail = camera.thumbnail
+        // Match both media types the app captures. Filtering to images alone hides
+        // recorded movies, even though the app saves them to the library.
+        PhotosPicker(selection: $selectedItems, matching: .any(of: [.images, .videos]), photoLibrary: .shared()) {
+            thumbnailImage(thumbnail)
         }
-		.frame(width: 64.0, height: 64.0)
-		.cornerRadius(8)
+		.frame(width: .buttonDiameter, height: .buttonDiameter)
+		.clipShape(.circle)
+		.thinMaterial(in: .circle)
         .disabled(camera.captureActivity.isRecording)
     }
-    
+
+    // Builds the picker's label. The label closure above is `@Sendable`, so this
+    // method is `nonisolated` for that closure to call it.
     @ViewBuilder
-    var thumbnail: some View {
-        if let thumbnail = camera.thumbnail {
+    nonisolated private func thumbnailImage(_ thumbnail: CGImage?) -> some View {
+        if let thumbnail {
             Image(thumbnail)
                 .resizable()
-                .aspectRatio(contentMode: .fill)
+                .scaledToFill()
                 .animation(.easeInOut(duration: 0.3), value: thumbnail)
         } else {
-            Image(systemName: "photo.on.rectangle")
+            // The placeholder scales to the well rather than inheriting the toolbar's font size,
+            // inset so the glyph doesn't reach the bezel.
+            Image(systemName: "photo")
+                .resizable()
+                .scaledToFit()
+                .padding(10)
         }
     }
 }

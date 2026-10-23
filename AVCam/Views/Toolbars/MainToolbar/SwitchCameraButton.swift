@@ -20,8 +20,7 @@ struct SwitchCameraButton<CameraModel: Camera>: View {
         } label: {
             Image(systemName: "arrow.triangle.2.circlepath")
         }
-        .buttonStyle(DefaultButtonStyle(size: .large))
-        .frame(width: largeButtonSize.width, height: largeButtonSize.height)
+        .buttonStyle(CameraButtonStyle(size: .large, background: .material))
         .disabled(camera.captureActivity.isRecording)
         .allowsHitTesting(!camera.isSwitchingVideoDevices)
     }

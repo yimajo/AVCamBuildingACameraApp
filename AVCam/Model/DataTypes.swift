@@ -26,7 +26,10 @@ enum CameraStatus {
 /// An enumeration that defines the activity states the capture service supports.
 ///
 /// This type provides feedback to the UI regarding the active status of the `CaptureService` actor.
-enum CaptureActivity {
+///
+/// The app builds with `MainActor` as its default actor isolation, and the capture
+/// tier reads these values on the session queue, so this type is `nonisolated`.
+nonisolated enum CaptureActivity {
     case idle
     /// A status that indicates the capture service is performing photo capture.
     case photoCapture(willCapture: Bool = false, isLivePhoto: Bool = false)
@@ -96,26 +99,41 @@ struct Movie: Sendable {
 struct PhotoFeatures {
     let isLivePhotoEnabled: Bool
     let qualityPrioritization: QualityPrioritization
-    let maxPhotoDimensions: CMVideoDimensions
 }
 
 /// A structure that represents the capture capabilities of `CaptureService` in
 /// its current configuration.
-struct CaptureCapabilities {
+///
+/// The output services create these values off the main actor, so this type is
+/// `nonisolated` for the same reason as `CaptureActivity`.
+nonisolated struct CaptureCapabilities {
 
     let isLivePhotoCaptureSupported: Bool
     let isHDRSupported: Bool
-    let supportedPhotoDimensions: [CMVideoDimensions]
-
+    
     init(isLivePhotoCaptureSupported: Bool = false,
-         isHDRSupported: Bool = false,
-         supportedPhotoDimensions: [CMVideoDimensions] = []) {
+         isHDRSupported: Bool = false) {
         self.isLivePhotoCaptureSupported = isLivePhotoCaptureSupported
         self.isHDRSupported = isHDRSupported
-        self.supportedPhotoDimensions = supportedPhotoDimensions
     }
-
+    
     static let unknown = CaptureCapabilities()
+}
+
+/// An enumeration of the changes that `CaptureService` reports as it runs.
+///
+/// The service reports its changes as a single sequence of these values rather
+/// than one sequence per kind of change, which keeps them in the order the
+/// service produces them.
+enum CaptureEvent {
+    /// A change to what the service is currently capturing.
+    case activity(CaptureActivity)
+    /// A change to the features the service's current configuration supports.
+    case capabilities(CaptureCapabilities)
+    /// A change to whether capture controls show a fullscreen appearance.
+    case fullscreenControls(isShowing: Bool)
+    /// A change to whether higher-priority media processing interrupts capture.
+    case interruption(isInterrupted: Bool)
 }
 
 enum QualityPrioritization: Int, Identifiable, CaseIterable, CustomStringConvertible, Codable {
@@ -144,16 +162,17 @@ enum CameraError: Error {
     case deviceChangeFailed
 }
 
-protocol OutputService {
+nonisolated protocol OutputService {
     associatedtype Output: AVCaptureOutput
     var output: Output { get }
     var captureActivity: CaptureActivity { get }
+    var captureActivities: AsyncStream<CaptureActivity> { get }
     var capabilities: CaptureCapabilities { get }
     func updateConfiguration(for device: AVCaptureDevice)
     func setVideoRotationAngle(_ angle: CGFloat)
 }
 
-extension OutputService {
+nonisolated extension OutputService {
     func setVideoRotationAngle(_ angle: CGFloat) {
         // Set the rotation angle on the output object's video connection.
         output.connection(with: .video)?.videoRotationAngle = angle

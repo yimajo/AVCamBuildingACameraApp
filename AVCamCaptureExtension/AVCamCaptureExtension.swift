@@ -5,13 +5,16 @@ Abstract:
 A Locked Camera Capture extension for AVCam.
 */
 
+import ExtensionKit
 import Foundation
 import LockedCameraCapture
 import SwiftUI
 import os
 
+// This type is main-actor isolated, by the app's default actor isolation, but
+// `LockedCameraCaptureExtension` isn't, so the conformance carries the isolation.
 @main
-struct AVCamCaptureExtension: LockedCameraCaptureExtension {
+struct AVCamCaptureExtension: @MainActor LockedCameraCaptureExtension {
     
     @State private var camera = CameraModel()
     
@@ -28,4 +31,4 @@ struct AVCamCaptureExtension: LockedCameraCaptureExtension {
 }
 
 /// A global logger for the app.
-let logger = Logger()
+nonisolated let logger = Logger()

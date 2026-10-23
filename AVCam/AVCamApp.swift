@@ -22,6 +22,8 @@ struct AVCamApp: App {
         WindowGroup {
             CameraView(camera: camera)
                 .statusBarHidden(true)
+                // Hide the home indicator, which the system otherwise draws over the video.
+                .persistentSystemOverlays(.hidden)
                 .task {
                     // Start the capture pipeline.
                     await camera.start()
@@ -30,7 +32,7 @@ struct AVCamApp: App {
                 // the camera is running and the app becomes active.
                 .onChange(of: scenePhase) { _, newPhase in
                     guard camera.status == .running, newPhase == .active else { return }
-                    Task { @MainActor in
+                    Task {
                         await camera.syncState()
                     }
                 }
@@ -39,4 +41,4 @@ struct AVCamApp: App {
 }
 
 /// A global logger for the app.
-let logger = Logger()
+nonisolated let logger = Logger()
